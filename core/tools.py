@@ -10,7 +10,9 @@ Reúne las herramientas vistas en el curso:
 
 import os
 import sys
+import ast
 import math
+import operator
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -23,6 +25,45 @@ from langchain_core.tools import tool
 
 from core.rag import obtener_motor
 
+_MAX_LARGO = 200
+_MAX_BITS = 4096
+_BINARIOS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+             ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
+             ast.Mod: operator.mod, ast.Pow: operator.pow}
+_UNARIOS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+def _evaluar_seguro(expresion: str, nombres: dict):
+    """Evalúa solo aritmética (sin eval): números, operadores y funciones permitidas."""
+    if not isinstance(expresion, str) or len(expresion) > _MAX_LARGO:
+        raise ValueError("expresión no válida o demasiado larga")
+
+    def numero(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("solo se permiten números")
+        if isinstance(v, int) and v.bit_length() > _MAX_BITS:
+            raise ValueError("el número es demasiado grande")
+        return v
+
+    def calc(n):
+        if isinstance(n, ast.Constant):
+            return numero(n.value)
+        if isinstance(n, ast.BinOp) and type(n.op) in _BINARIOS:
+            a, b = calc(n.left), calc(n.right)
+            if isinstance(n.op, ast.Pow) and (abs(b) > 1000 or abs(a) > 10**12):
+                raise ValueError("potencia demasiado grande")
+            return numero(_BINARIOS[type(n.op)](a, b))
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _UNARIOS:
+            return numero(_UNARIOS[type(n.op)](calc(n.operand)))
+        if isinstance(n, ast.Name) and n.id in nombres and not callable(nombres[n.id]):
+            return numero(nombres[n.id])
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and callable(nombres.get(n.func.id)) and not n.keywords):
+            return numero(nombres[n.func.id](*[calc(a) for a in n.args]))
+        raise ValueError("operación no permitida")
+
+    return calc(ast.parse(expresion.strip(), mode="eval").body)
+
 
 @tool
 def calculadora(expresion: str) -> str:
@@ -32,7 +73,7 @@ def calculadora(expresion: str) -> str:
         ctx = {"sqrt": math.sqrt, "log": math.log, "pi": math.pi,
                "e": math.e, "abs": abs, "round": round,
                "sin": math.sin, "cos": math.cos, "tan": math.tan}
-        return f"{expresion} = {eval(expresion, {'__builtins__': {}}, ctx)}"
+        return f"{expresion} = {_evaluar_seguro(expresion, ctx)}"
     except Exception as e:
         return f"Error al calcular: {e}"
 
